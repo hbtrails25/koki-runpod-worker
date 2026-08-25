@@ -9,6 +9,7 @@ the container.
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import os
@@ -21,12 +22,12 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 
-WORKER_VERSION = "0.8.0"
+WORKER_VERSION = "0.8.1"
 MODEL_ID = os.environ.get("MODEL_ID", "Qwen/Qwen3-VL-4B-Instruct")
 ALLOWED_HOST = os.environ.get("KOKI_ALLOWED_HOST", "koki.ntekcache.com").strip().lower()
 MAX_IMAGE_BYTES = max(1, min(50, int(os.environ.get("MAX_IMAGE_MB", "25")))) * 1024 * 1024
 MAX_IMAGE_EDGE = max(960, min(2560, int(os.environ.get("MAX_IMAGE_EDGE", "1600"))))
-MAX_NEW_TOKENS = max(512, min(4096, int(os.environ.get("MAX_NEW_TOKENS", "2600"))))
+MAX_NEW_TOKENS = max(512, min(4096, int(os.environ.get("MAX_NEW_TOKENS", "4096"))))
 
 _model: Any = None
 _processor: Any = None
@@ -203,7 +204,7 @@ def get_model() -> tuple[Any, Any]:
         _processor = AutoProcessor.from_pretrained(MODEL_ID)
         _model = AutoModelForImageTextToText.from_pretrained(
             MODEL_ID,
-            torch_dtype="auto",
+            dtype="auto",
             device_map="auto",
             low_cpu_mem_usage=True,
             attn_implementation="sdpa",
@@ -215,37 +216,97 @@ def get_model() -> tuple[Any, Any]:
 
 def parse_json_object(text: str) -> dict[str, Any]:
     cleaned = text.strip()
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        start = cleaned.find("{")
-        if start < 0:
-            raise RuntimeError("The vision model returned no JSON object.")
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    cleaned = re.sub(r"```(?:json)?", "", cleaned, flags=re.IGNORECASE).strip()
+    candidates = [cleaned]
+    for opener, closer in [("{", "}"), ("[", "]")]:
+        start = cleaned.find(opener)
+        end = cleaned.rfind(closer)
+        if start >= 0 and end > start:
+            candidates.append(cleaned[start : end + 1])
+
+    def as_object(value: Any) -> dict[str, Any] | None:
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, list) and all(isinstance(item, dict) for item in value):
+            return {"items": value}
+        return None
+
+    for candidate in dict.fromkeys(candidates):
+        if not candidate:
+            continue
         try:
-            parsed, _ = json.JSONDecoder().raw_decode(cleaned[start:])
-        except json.JSONDecodeError as error:
-            raise RuntimeError("The vision model returned unreadable JSON.") from error
-    if not isinstance(parsed, dict):
-        raise RuntimeError("The vision model returned an invalid result.")
-    return parsed
+            parsed = json.loads(candidate)
+            converted = as_object(parsed)
+            if converted is not None:
+                return converted
+        except json.JSONDecodeError:
+            pass
+        start_positions = [position for position in (candidate.find("{"), candidate.find("[")) if position >= 0]
+        if start_positions:
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(candidate[min(start_positions) :])
+                converted = as_object(parsed)
+                if converted is not None:
+                    return converted
+            except json.JSONDecodeError:
+                pass
+        repaired = candidate.replace("“", '"').replace("”", '"').replace("’", "'")
+        repaired = re.sub(r",\s*([}\]])", r"\1", repaired)
+        try:
+            parsed = json.loads(repaired)
+            converted = as_object(parsed)
+            if converted is not None:
+                return converted
+        except json.JSONDecodeError:
+            pass
+        try:
+            parsed = ast.literal_eval(repaired)
+            converted = as_object(parsed)
+            if converted is not None:
+                return converted
+        except (ValueError, SyntaxError):
+            pass
+    if "{" not in cleaned and "[" not in cleaned:
+        raise RuntimeError("The vision model returned no JSON object.")
+    raise RuntimeError("The vision model returned unreadable JSON.")
+
+
+def bounded_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def bounded_int(value: Any, default: int = 1) -> int:
+    try:
+        return max(1, min(999, int(value)))
+    except (TypeError, ValueError):
+        return default
 
 
 def normalize_result(result: dict[str, Any], job_type: str, max_items: int) -> dict[str, Any]:
     if job_type == "card":
-        result["confidence"] = max(0.0, min(1.0, float(result.get("confidence", 0) or 0)))
+        result["confidence"] = bounded_float(result.get("confidence", 0))
         result["needs_back_photo"] = bool(result.get("needs_back_photo", True))
         return result
     items = result.get("items")
+    if not isinstance(items, list):
+        for alias in ("products", "results", "objects"):
+            if isinstance(result.get(alias), list):
+                items = result[alias]
+                break
+    if not isinstance(items, list) and result.get("product_name"):
+        items = [result]
     if not isinstance(items, list):
         raise RuntimeError("The vision model did not return a product list.")
     normalized: list[dict[str, Any]] = []
     for item in items[:max_items]:
         if not isinstance(item, dict):
             continue
-        item["confidence"] = max(0.0, min(1.0, float(item.get("confidence", 0) or 0)))
-        item["quantity"] = max(1, min(999, int(item.get("quantity", 1) or 1)))
+        item["confidence"] = bounded_float(item.get("confidence", 0))
+        item["quantity"] = bounded_int(item.get("quantity", 1))
         item["needs_review"] = bool(item.get("needs_review", False)) or not item.get("product_name")
         bbox = item.get("bbox")
         if not (isinstance(bbox, list) and len(bbox) == 4 and all(isinstance(value, (int, float)) for value in bbox)):
@@ -258,11 +319,9 @@ def normalize_result(result: dict[str, Any], job_type: str, max_items: int) -> d
     return {**result, "items": normalized}
 
 
-def analyze(image: Any, prompt: str, job_type: str, max_items: int) -> dict[str, Any]:
+def generate_chat(model: Any, processor: Any, messages: list[dict[str, Any]], max_tokens: int) -> str:
     import torch
 
-    model, processor = get_model()
-    messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": prompt}]}]
     inputs = processor.apply_chat_template(
         messages,
         tokenize=True,
@@ -274,12 +333,55 @@ def analyze(image: Any, prompt: str, job_type: str, max_items: int) -> dict[str,
     with torch.inference_mode():
         output = model.generate(
             **inputs,
-            max_new_tokens=MAX_NEW_TOKENS if job_type == "mixed" else min(1400, MAX_NEW_TOKENS),
+            max_new_tokens=max_tokens,
             do_sample=False,
             use_cache=True,
         )
-    answer = processor.batch_decode(output[:, input_length:], skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
-    return normalize_result(parse_json_object(answer), job_type, max_items)
+    return processor.batch_decode(output[:, input_length:], skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
+
+
+def repair_prompt(answer: str, job_type: str, max_items: int) -> str:
+    if job_type == "card":
+        schema = '{"sport":null,"player":null,"year":null,"manufacturer":null,"set_name":null,"card_number":null,"team":null,"is_rookie":false,"parallel_name":null,"is_autograph":false,"is_serial_numbered":false,"serial_text":null,"confidence":0,"needs_back_photo":true,"notes":null}'
+    else:
+        schema = '{"items":[{"brand":null,"product_name":null,"model_number":null,"category":null,"visible_text":null,"barcode":null,"quantity":1,"condition_guess":null,"confidence":0,"needs_review":true,"bbox":null,"notes":null}]}'
+    return (
+        "Repair the draft into exactly one valid minified JSON object. Return JSON only: no markdown, explanation or analysis. "
+        "Preserve supported facts, replace missing or uncertain values with null, and never invent product details. "
+        f"Use this shape and include at most {max_items} item(s): {schema}\nDRAFT:\n{answer[:14000]}"
+    )
+
+
+def log_answer_preview(label: str, answer: str) -> None:
+    preview = re.sub(r"\s+", " ", answer).strip()[:1200]
+    log(f"{label} response preview: {preview or '[empty]'}")
+
+
+def analyze(image: Any, prompt: str, job_type: str, max_items: int) -> dict[str, Any]:
+    model, processor = get_model()
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": "You are a strict JSON API. Return only one valid JSON object and never include reasoning or markdown."}]},
+        {"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": prompt}]},
+    ]
+    max_tokens = MAX_NEW_TOKENS if job_type == "mixed" else min(1600, MAX_NEW_TOKENS)
+    answer = generate_chat(model, processor, messages, max_tokens)
+    try:
+        return normalize_result(parse_json_object(answer), job_type, max_items)
+    except RuntimeError as first_error:
+        log(f"Primary structured response failed validation: {first_error}")
+        log_answer_preview("Primary", answer)
+    repair_messages = [
+        {"role": "system", "content": [{"type": "text", "text": "You repair data into strict JSON. Output one JSON object only."}]},
+        {"role": "user", "content": [{"type": "text", "text": repair_prompt(answer, job_type, max_items)}]},
+    ]
+    repaired_answer = generate_chat(model, processor, repair_messages, max_tokens)
+    try:
+        repaired = normalize_result(parse_json_object(repaired_answer), job_type, max_items)
+        repaired["_json_repaired"] = True
+        return repaired
+    except RuntimeError as repair_error:
+        log_answer_preview("Repair", repaired_answer)
+        raise RuntimeError(f"The vision model returned unreadable JSON after one repair attempt: {repair_error}") from repair_error
 
 
 def report_failure(payload: dict[str, Any], message: str) -> None:
@@ -300,7 +402,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
             "ok": True,
             "worker_version": WORKER_VERSION,
             "model": MODEL_ID,
-            "capabilities": ["qwen3_vl", "tesseract_ocr", "zbar_barcode", "structured_json", "koki_callbacks"],
+            "capabilities": ["qwen3_vl", "tesseract_ocr", "zbar_barcode", "structured_json", "json_repair", "koki_callbacks"],
         }
     started = time.monotonic()
     payload: dict[str, Any] | None = None

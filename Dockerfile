@@ -8,7 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     KOKI_ALLOWED_HOST=koki.ntekcache.com \
     MAX_IMAGE_MB=25 \
     MAX_IMAGE_EDGE=1600 \
-    MAX_NEW_TOKENS=2600
+    MAX_NEW_TOKENS=4096
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tesseract-ocr libzbar0 libgl1 libglib2.0-0 ca-certificates \

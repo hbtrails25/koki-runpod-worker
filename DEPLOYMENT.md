@@ -5,7 +5,9 @@
 2. In RunPod, choose **Serverless → New endpoint → Deploy from a GitHub
    repository** (or **Deploy from a Docker image** if you built the image).
 3. Use endpoint type **Queue**.
-4. Choose the **24 GB** GPU group (L4, A5000, 3090 or equivalent).
+4. Choose the standard **24 GB** GPU group. Enable **RTX A5000** and
+   **GeForce RTX 3090**. Do not enable RTX PRO 6000 Blackwell, RTX 5090, RTX
+   5080, or other Blackwell GPUs with this PyTorch image.
 5. Set **Minimum workers** to `0`.
 6. Set **Maximum workers** to `1`.
 7. Set **Idle timeout** to `5` seconds.
