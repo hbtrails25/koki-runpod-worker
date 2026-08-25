@@ -1,0 +1,8 @@
+runpod>=1.7,<2
+transformers>=4.57,<5
+accelerate>=1.4,<2
+safetensors>=0.5,<1
+pillow>=10,<13
+pytesseract>=0.3.13,<1
+pyzbar>=0.1.9,<1
+sentencepiece>=0.2,<1
